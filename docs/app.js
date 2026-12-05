@@ -1,5 +1,6 @@
 import { buildJob, DPI, FEED_LINES, INTER_JOB_GAP_DOTS, WIDTH_DOTS } from "./protocol.js?v=2.1";
 import { Printer } from "./printer.js?v=2.1";
+import { UsbPrinter, usbAvailable } from "./usbprinter.js?v=2.1";
 import { loadDesign, cropDesign, designBlob, designThumb, grayAtSize, previewBitmap, ghostThumb, packRows, mergeRows,
          calibrationGray, sizeCheckDesign } from "./imaging.js?v=2.1";
 import { listRecent, getRecent, touchRecent, removeRecent } from "./library.js?v=2.1";
@@ -15,7 +16,8 @@ const store = {
 
 const settings = Object.assign({ threshold: 160, density: 4, mirror: false, topMarginIn: 0.25 },
                                store.get("settings", {}));
-const printer = new Printer();
+// On this PC the desktop helper serves the app and prints over USB; everywhere else it's Bluetooth.
+const printer = (await usbAvailable()) ? new UsbPrinter() : new Printer();
 const sheet = new SheetView($("sheet"));
 applyCalibration();
 const saved = store.get("sheet", { cursor: 0, ghosts: [] });
@@ -410,7 +412,8 @@ function say(text, bad = false) {
   $("message").classList.toggle("bad", bad);
 }
 
-$("version").textContent = `Stencil v${VERSION}`;
+$("version").textContent = `Stencil v${VERSION}${printer.isUsb ? " · USB" : ""}`;
+if (printer.isUsb) printer.connect().catch(err => say(err.message || String(err), true));
 
 if ("serviceWorker" in navigator && location.protocol === "https:") {
   navigator.serviceWorker.register("sw.js?v=2.1").catch(() => {});
