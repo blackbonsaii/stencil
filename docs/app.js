@@ -1,12 +1,12 @@
-import { buildJob, DPI, FEED_LINES, INTER_JOB_GAP_DOTS, WIDTH_DOTS } from "./protocol.js?v=2.1";
-import { Printer } from "./printer.js?v=2.1";
-import { UsbPrinter, usbAvailable } from "./usbprinter.js?v=2.1";
+import { buildJob, DPI, FEED_LINES, INTER_JOB_GAP_DOTS, WIDTH_DOTS } from "./protocol.js?v=2.2";
+import { Printer } from "./printer.js?v=2.2";
+import { UsbPrinter, usbAvailable } from "./usbprinter.js?v=2.2";
 import { loadDesign, cropDesign, designBlob, designThumb, grayAtSize, previewBitmap, ghostThumb, packRows, mergeRows,
-         calibrationGray, sizeCheckDesign } from "./imaging.js?v=2.1";
-import { listRecent, getRecent, touchRecent, removeRecent } from "./library.js?v=2.1";
-import { openCrop } from "./crop.js?v=2.1";
-const VERSION = "2.1";
-import { SheetView, PRINT_X0, SHEET_H, fmtIn } from "./sheet.js?v=2.1";
+         calibrationGray, sizeCheckDesign } from "./imaging.js?v=2.2";
+import { listRecent, getRecent, touchRecent, removeRecent } from "./library.js?v=2.2";
+import { openCrop } from "./crop.js?v=2.2";
+const VERSION = "2.2";
+import { SheetView, PRINT_X0, SHEET_H, fmtIn } from "./sheet.js?v=2.2";
 
 const $ = id => document.getElementById(id);
 const store = {
@@ -62,24 +62,49 @@ $("size-check").addEventListener("click", () => {
   say("4 × 4 in size check placed. Print it, then measure the square's height and width.");
 });
 
-$("file").addEventListener("change", async e => {
-  const file = e.target.files[0];
-  e.target.value = "";
-  if (!file) return;
+/** Open picture files (chosen, dropped, pasted or sent from the phone) and put each on the sheet. */
+async function addFiles(files, from) {
+  const pics = [...files].filter(f => !f.type || f.type.startsWith("image/"));
+  if (!pics.length) return say("That isn't a picture. Use a PNG or JPEG of the design.", true);
   say("Loading…");
-  try {
-    addDesign(await loadDesign(file));
-    say("");
-  } catch (err) {
-    say(err.message || "Couldn't open that image.", true);
+  for (const f of pics) {
+    try {
+      addDesign(await loadDesign(f, f.name || "design"));
+      record(`design added (${from}): ${f.name || "pasted image"}, ${Math.round(f.size / 1024)} KB`, "design");
+      say("");
+    } catch (err) {
+      say(`${f.name || "That image"}: ${err.message || "couldn't open it."}`, true);
+    }
   }
+}
+
+$("file").addEventListener("change", e => {
+  const files = [...e.target.files];
+  e.target.value = "";
+  if (files.length) addFiles(files, "chosen");
+});
+
+// Drop picture files anywhere on the window, or paste one (Ctrl+V) copied from another app.
+addEventListener("dragover", e => { if (e.dataTransfer?.types.includes("Files")) { e.preventDefault(); document.body.classList.add("dropping"); } });
+addEventListener("dragleave", e => { if (!e.relatedTarget) document.body.classList.remove("dropping"); });
+addEventListener("drop", e => {
+  document.body.classList.remove("dropping");
+  if (!e.dataTransfer?.files.length) return;
+  e.preventDefault();
+  addFiles(e.dataTransfer.files, "dropped");
+});
+addEventListener("paste", e => {
+  if (e.target.closest?.("input, textarea")) return;     // pasting a number into a size box
+  const files = [...(e.clipboardData?.items ?? [])].filter(i => i.kind === "file").map(i => i.getAsFile()).filter(Boolean);
+  if (files.length) { e.preventDefault(); addFiles(files, "pasted"); }
 });
 
 /** Each design's preview: exactly the dots that will print, at its current size. */
+const INK = [91, 63, 217];   // stencil-transfer purple, how the lines look on skin
 function refreshPreview(it) {
   const key = `${it.w}x${it.h}`;
   if (key !== it.grayKey) { it.gray = grayAtSize(it.design, it.w, it.h); it.grayKey = key; }
-  it.bitmap = previewBitmap(it.gray, it.w, it.h, settings.threshold, settings.mirror);
+  it.bitmap = previewBitmap(it.gray, it.w, it.h, settings.threshold, settings.mirror, INK);
 }
 function refreshPreviews() {
   for (const it of sheet.items) refreshPreview(it);
@@ -273,9 +298,9 @@ printer.addEventListener("log", e => record(e.detail));
 addEventListener("error", e => record(`${e.message} (${(e.filename || "").split("/").pop()}:${e.lineno})`, "app error"));
 addEventListener("unhandledrejection", e => record(String(e.reason?.stack || e.reason), "app error"));
 addEventListener("pagehide", () => store.set(LOG_KEY, logLines));
-record(`app started: Stencil v${VERSION}, ${printer.isUsb ? "USB" : "Bluetooth"}, ${navigator.userAgent}`, "start");
+record(`app started: Stencil Print Studio v${VERSION}, ${printer.isUsb ? "USB" : "Bluetooth"}, ${navigator.userAgent}`, "start");
 $("copy-log").addEventListener("click", async () => {
-  const text = `Stencil v${VERSION} · ${navigator.userAgent}\n${logLines.join("\n")}`;
+  const text = `Stencil Print Studio v${VERSION} · ${navigator.userAgent}\n${logLines.join("\n")}`;
   try { await navigator.clipboard.writeText(text); $("copy-log").textContent = "Copied"; }
   catch {
     const r = document.createRange(); r.selectNodeContents($("log"));
@@ -389,6 +414,103 @@ printer.addEventListener("connection", () => {
   }
 });
 
+// ---- view: whole sheet, true size, every dot ---------------------------------------
+
+// Screen calibration is kept in device pixels, so browser zoom (Ctrl +/-) doesn't spoil it.
+const screenPxPerIn = () => settings.devPxPerIn ? settings.devPxPerIn / devicePixelRatio : null;
+const ZOOM_NOTES = {
+  fit: "",
+  actual: "True size: 1 inch on screen is 1 inch on paper. Scroll or drag the paper to look around.",
+  dots: "Dot view: every square is one dot the printer will burn. Scroll or drag the paper to look around.",
+};
+function setView(mode) {
+  if (mode === "actual" && !screenPxPerIn()) return openScreenCal(true);
+  sheet.setZoom(mode, screenPxPerIn() ?? 96);
+}
+for (const m of ["fit", "actual", "dots"]) $(`view-${m}`).addEventListener("click", () => setView(m));
+sheet.addEventListener("zoom", () => {
+  for (const m of ["fit", "actual", "dots"]) $(`view-${m}`).setAttribute("aria-pressed", String(sheet.zoom === m));
+  $("zoom-note").textContent = ZOOM_NOTES[sheet.zoom];
+  $("zoom-note").hidden = sheet.zoom === "fit";
+  record(`view: ${sheet.zoom}${sheet.zoom === "actual" ? ` at ${sheet.cssPxPerIn.toFixed(1)} px/in` : ""}`, "view");
+});
+addEventListener("resize", () => {                     // browser zoom changes CSS pixels per inch
+  if (sheet.zoom === "actual" && screenPxPerIn()) { sheet.cssPxPerIn = screenPxPerIn(); sheet.draw(); }
+});
+
+const CARD_W = 3.370, CARD_H = 2.125;                   // a bank card: the same size everywhere
+function openScreenCal(thenTrueSize = false) {
+  const d = $("screen-cal");
+  let ppi = screenPxPerIn() ?? 96;
+  const show = () => {
+    $("cal-card").style.width = `${ppi * CARD_W}px`;
+    $("cal-card").style.height = `${ppi * CARD_H}px`;
+    $("cal-ppi").value = ppi.toFixed(1);
+  };
+  $("cal-ppi").oninput = e => { ppi = +e.target.value; show(); };
+  $("cal-less").onclick = () => { ppi = Math.max(40, ppi - 0.5); show(); };
+  $("cal-more").onclick = () => { ppi = Math.min(300, ppi + 0.5); show(); };
+  d.onclose = () => {
+    if (d.returnValue !== "save") return;
+    settings.devPxPerIn = ppi * devicePixelRatio;
+    store.set("settings", settings);
+    record(`screen calibrated: ${ppi.toFixed(1)} px per inch at ${devicePixelRatio}× (${screen.width}×${screen.height})`, "view");
+    if (thenTrueSize || sheet.zoom === "actual") sheet.setZoom("actual", ppi);
+  };
+  show();
+  d.returnValue = "";
+  d.showModal();
+}
+$("screen-cal-open").addEventListener("click", () => openScreenCal(false));
+
+// ---- designs from the phone (desktop helper only) -----------------------------------
+
+let inboxAfter = 0, inboxTimer = null;
+async function checkInbox(adopt = true) {
+  try {
+    const j = await (await fetch(`api/inbox?after=${inboxAfter}`, { cache: "no-store" })).json();
+    for (const it of j.items) {
+      inboxAfter = Math.max(inboxAfter, it.id);
+      if (!adopt) continue;                              // on start-up: skip what arrived before
+      const blob = await (await fetch(`api/inbox/${it.id}`, { cache: "no-store" })).blob();
+      await addFiles([new File([blob], it.name, { type: blob.type })], "phone");
+      $("phone-got").textContent = `Received ${it.name}`;
+      say(`${it.name} arrived from your phone and is on the sheet.`);
+    }
+    $("phone").classList.toggle("live", j.receiving);
+    clearTimeout(inboxTimer);
+    if (j.receiving) inboxTimer = setTimeout(checkInbox, 1500);
+  } catch (err) {
+    record(`checking for phone designs failed: ${err.message}`, "phone");
+    clearTimeout(inboxTimer);
+    inboxTimer = setTimeout(checkInbox, 5000);
+  }
+}
+$("phone").hidden = !printer.isUsb;
+$("phone").addEventListener("click", async () => {
+  const d = $("phone-dialog");
+  $("phone-qr").innerHTML = ""; $("phone-url").textContent = "Starting…"; $("phone-got").textContent = "";
+  d.showModal();
+  try {
+    const r = await fetch("api/phone/start", { method: "POST" });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    if (j.qr) $("phone-qr").innerHTML = j.qr;      // SVG made by the helper on this computer
+    $("phone-url").textContent = j.url;
+    $("phone-idle").textContent = `It switches itself off after ${j.stopsAfterIdleMin} minutes without use.`;
+    checkInbox();
+  } catch (err) {
+    $("phone-url").textContent = `Couldn't start: ${err.message}`;
+    record(`phone receive failed to start: ${err.message}`, "phone");
+  }
+});
+$("phone-stop").addEventListener("click", async () => {
+  await fetch("api/phone/stop", { method: "POST" }).catch(() => {});
+  $("phone").classList.remove("live");
+  $("phone-dialog").close();
+});
+if (printer.isUsb) checkInbox(false);
+
 // ---- calibration ------------------------------------------------------------------
 
 $("cal-top").value = settings.topMarginIn.toFixed(2);
@@ -428,9 +550,9 @@ function say(text, bad = false) {
   if (bad && text) record(text, "shown to user");   // every error message the user saw is on record
 }
 
-$("version").textContent = `Stencil v${VERSION}${printer.isUsb ? " · USB" : ""}`;
+$("version").textContent = `Stencil Print Studio v${VERSION}${printer.isUsb ? " · USB" : " · Bluetooth"}`;
 if (printer.isUsb) printer.connect().catch(err => say(err.message || String(err), true));
 
 if ("serviceWorker" in navigator && location.protocol === "https:") {
-  navigator.serviceWorker.register("sw.js?v=2.1").catch(() => {});
+  navigator.serviceWorker.register("sw.js?v=2.2").catch(() => {});
 }

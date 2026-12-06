@@ -10,7 +10,8 @@ Everything that happens (helper, printer and the app in the browser) is recorded
 per line, in ~/.local/state/stencil/events.jsonl, so problems can be diagnosed afterwards without
 anyone copying logs by hand.
 """
-import argparse, glob, http.server, json, os, select, subprocess, sys, threading, time, traceback, tty, webbrowser
+import argparse, glob, http.server, json, os, re, secrets, select, socket, subprocess, sys, threading, time, traceback, tty, webbrowser
+from urllib.parse import unquote
 from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -273,6 +274,156 @@ class UsbPrinter:
 PRINTER = UsbPrinter()
 
 
+# ---- designs from the phone --------------------------------------------------------------------
+# An upload page on the home network, switched on from the app. Its address carries a random code,
+# it turns itself off after IDLE_STOP seconds without use, and it only accepts images.
+
+PHONE_PORT = 8765
+PICTURES = os.path.join(os.path.expanduser("~/Pictures"), "Stencil")
+IDLE_STOP = 15 * 60
+MAX_UPLOAD = 40 * 1024 * 1024
+IMAGE_TYPES = {b"\xff\xd8\xff": ".jpg", b"\x89PNG": ".png", b"GIF8": ".gif", b"RIFF": ".webp"}
+
+UPLOAD_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Send to Stencil Print Studio</title>
+<style>body{margin:0;background:#0b0b0e;color:#f2f0f8;font:17px/1.4 system-ui,-apple-system,sans-serif;padding:28px 20px}
+h1{font-size:22px;margin:0 0 6px}p{color:#a39fb5;margin:0 0 22px}
+label{display:block;background:#5b3fd9;color:#fff;text-align:center;border-radius:12px;padding:18px;font-weight:600}
+input{display:none}ul{list-style:none;padding:0;margin:22px 0 0}li{padding:10px 0;border-bottom:1px solid #2a2933}
+.ok{color:#6ee7a0}.bad{color:#ff8a80}</style></head><body>
+<h1>Send to Stencil Print Studio</h1><p>Pick one or more designs. They appear on the sheet on the computer.</p>
+<label>Choose designs<input id="f" type="file" accept="image/*" multiple></label><ul id="l"></ul>
+<script>
+f.onchange = async () => {
+  for (const file of f.files) {
+    const li = document.createElement("li"); li.textContent = file.name + " … sending"; l.prepend(li);
+    try {
+      const r = await fetch(location.pathname.replace(/\\/?$/, "/upload"), { method: "POST", body: file,
+        headers: { "X-Filename": encodeURIComponent(file.name) } });
+      li.textContent = file.name + (r.ok ? " ✓ sent" : " ✕ " + await r.text()); li.className = r.ok ? "ok" : "bad";
+    } catch (e) { li.textContent = file.name + " ✕ couldn't reach the computer"; li.className = "bad"; }
+  }
+  f.value = "";
+};
+</script></body></html>"""
+
+
+def lan_address():
+    """This computer's address on the home network (no packet is actually sent)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+        try:
+            sk.connect(("192.0.2.1", 9)); return sk.getsockname()[0]
+        except OSError:
+            return "127.0.0.1"
+
+
+def qr_svg(text):
+    try:
+        import qrcode, qrcode.image.svg
+        img = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathImage, border=2)
+        return img.to_string(encoding="unicode")
+    except Exception as e:
+        log("warning", what=f"couldn't make a QR code: {e!r}")
+        return None
+
+
+class PhoneInbox:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.items = []                         # [{id, name, path, type}]
+        self.server = None
+        self.token = None
+        self.last_use = 0.0
+
+    def start(self):
+        with self.lock:
+            if self.server is None:
+                self.token = secrets.token_urlsafe(9)
+                srv = http.server.ThreadingHTTPServer(("0.0.0.0", PHONE_PORT), PhoneHandler)
+                self.server = srv
+                threading.Thread(target=srv.serve_forever, daemon=True, name="phone").start()
+                threading.Thread(target=self._idle_watch, args=(srv,), daemon=True, name="phone-idle").start()
+                log("phone_receive_on", port=PHONE_PORT)
+            self.last_use = time.monotonic()
+            url = f"http://{lan_address()}:{PHONE_PORT}/u/{self.token}"
+        return {"url": url, "qr": qr_svg(url), "stopsAfterIdleMin": IDLE_STOP // 60}
+
+    def stop(self, why="stopped from the app"):
+        with self.lock:
+            srv, self.server, self.token = self.server, None, None
+        if srv:
+            threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()), daemon=True).start()
+            log("phone_receive_off", reason=why)
+
+    def _idle_watch(self, srv):
+        while self.server is srv:
+            time.sleep(10)
+            if self.server is srv and time.monotonic() - self.last_use > IDLE_STOP:
+                self.stop(f"unused for {IDLE_STOP // 60} minutes")
+
+    def save(self, name, data):
+        ext = next((e for magic, e in IMAGE_TYPES.items() if data.startswith(magic)), None)
+        if ext == ".webp" and data[8:12] != b"WEBP": ext = None
+        if not ext:
+            raise ValueError("That isn't a picture the app can use (JPEG, PNG, GIF or WebP).")
+        stem = re.sub(r"[^A-Za-z0-9 ._-]", "_", os.path.splitext(os.path.basename(name))[0]).strip(" .") or "design"
+        os.makedirs(PICTURES, exist_ok=True)
+        path, n = os.path.join(PICTURES, stem + ext), 2
+        while os.path.exists(path):
+            path, n = os.path.join(PICTURES, f"{stem}-{n}{ext}"), n + 1
+        with open(path, "wb") as f: f.write(data)
+        with self.lock:
+            self.last_use = time.monotonic()
+            item = {"id": len(self.items) + 1, "name": os.path.basename(path), "path": path,
+                    "type": {".jpg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp"}[ext]}
+            self.items.append(item)
+        log("phone_received", file=path, bytes=len(data))
+        return item
+
+    @property
+    def receiving(self):
+        return self.server is not None
+
+
+INBOX = PhoneInbox()
+
+
+class PhoneHandler(http.server.BaseHTTPRequestHandler):
+    """The upload page the phone sees. Nothing else of the app is reachable from the network."""
+    def log_message(self, *a): pass
+
+    def _token_ok(self):
+        m = re.fullmatch(r"/u/([A-Za-z0-9_-]+)(/upload)?/?", self.path.split("?")[0])
+        return m if m and INBOX.token and secrets.compare_digest(m.group(1), INBOX.token) else None
+
+    def _reply(self, code, body, ctype="text/plain; charset=utf-8"):
+        b = body.encode() if isinstance(body, str) else body
+        self.send_response(code); self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(b))); self.send_header("Cache-Control", "no-store")
+        self.end_headers(); self.wfile.write(b)
+
+    def do_GET(self):
+        m = self._token_ok()
+        if not m or m.group(2):
+            log("phone_refused", path=self.path[:80], client=self.client_address[0]); return self._reply(404, "Not found")
+        INBOX.last_use = time.monotonic()
+        self._reply(200, UPLOAD_PAGE, "text/html; charset=utf-8")
+
+    def do_POST(self):
+        m = self._token_ok()
+        if not m or not m.group(2):
+            log("phone_refused", path=self.path[:80], client=self.client_address[0]); return self._reply(404, "Not found")
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if not 0 < n <= MAX_UPLOAD: raise ValueError("The picture is too big (40 MB at most).")
+            INBOX.save(unquote(self.headers.get("X-Filename", "design")), self.rfile.read(n))
+            self._reply(200, "ok")
+        except ValueError as e:
+            log("phone_upload_rejected", error=str(e)); self._reply(400, str(e))
+        except Exception as e:
+            log("crash", where="phone upload", error=repr(e), trace=traceback.format_exc()); self._reply(500, "The computer couldn't save it.")
+
+
 # ---- web server --------------------------------------------------------------------------------
 
 class Handler(http.server.SimpleHTTPRequestHandler):
@@ -315,6 +466,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
     def _guard(self, fn):
         try:
             fn()
+        except (BrokenPipeError, ConnectionResetError):
+            pass                                # the browser closed the page mid-reply: nothing wrong
         except Exception as e:                  # report, keep serving
             log("crash", where=f"{self.command} {self.path}", error=repr(e), trace=traceback.format_exc())
             try: self._json({"error": f"helper error: {e}"}, 500)
@@ -339,6 +492,19 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 return self._json({"connected": False})
         if p == "/api/usb/progress":
             return self._json(PRINTER.job)
+        if p == "/api/inbox":
+            after = int((self.path.split("after=")[1:] or ["0"])[0].split("&")[0] or 0)
+            with INBOX.lock:
+                items = [{"id": i["id"], "name": i["name"]} for i in INBOX.items if i["id"] > after]
+            return self._json({"receiving": INBOX.receiving, "items": items})
+        m = re.fullmatch(r"/api/inbox/(\d+)", p)
+        if m:
+            item = next((i for i in INBOX.items if i["id"] == int(m.group(1))), None)
+            if not item: return self._json({"error": "no such design"}, 404)
+            with open(item["path"], "rb") as f: data = f.read()
+            self.send_response(200); self.send_header("Content-Type", item["type"])
+            self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+            return
         return super().do_GET()
 
     def _post(self):
@@ -353,6 +519,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             if p == "/api/usb/print":
                 PRINTER.start_print(self._body(8 * 1024 * 1024))
                 return self._json({"ok": True}, 202)
+            if p == "/api/phone/start":
+                try:
+                    return self._json(INBOX.start())
+                except OSError as e:
+                    log("phone_receive_failed", error=str(e))
+                    return self._json({"error": f"Couldn't open the upload page ({e.strerror or e})."}, 409)
+            if p == "/api/phone/stop":
+                INBOX.stop(); return self._json({"ok": True})
             if p == "/api/log":
                 data = json.loads(self._body(1024 * 1024))
                 for e in data.get("entries", [])[:500]:
@@ -385,10 +559,17 @@ def main():
     print(f"Stencil running at {url}\nlog: {LOG_FILE}", flush=True)
     if not a.no_browser:
         threading.Timer(0.3, webbrowser.open, args=(url,)).start()
+    pid_file = os.path.join(LOG_DIR, "helper.pid")     # lets tools restart exactly this process
+    with open(pid_file, "w") as f: f.write(str(os.getpid()))
     try:
         srv.serve_forever()
     finally:
         log("helper_stop")
+        try:
+            with open(pid_file) as f:
+                if f.read().strip() == str(os.getpid()): os.remove(pid_file)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

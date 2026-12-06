@@ -1,6 +1,6 @@
 // Interactive preview of a US Letter sheet, in printer dots. Holds one or more designs:
 // tap one to select it, drag to move it, pinch to resize it.
-import { DPI, WIDTH_DOTS } from "./protocol.js?v=2.1";
+import { DPI, WIDTH_DOTS } from "./protocol.js?v=2.2";
 
 // Printable tissue of the user's stencil sheets: 214 × 259 mm (the rest of the 8.5 × 11 in
 // sheet is the glued strip at the top).
@@ -33,6 +33,10 @@ export class SheetView extends EventTarget {
   #gesture = null;
   #thumbs = new Map();
   #view = { s: 1, ox: 0, oy: 0 };
+  /** "fit" (whole sheet), "actual" (true size, needs cssPxPerIn) or "dots" (every printer dot visible) */
+  zoom = "fit";
+  cssPxPerIn = 96;
+  #center = { x: SHEET_W / 2, y: SHEET_H / 2 };   // sheet point in the middle of the view when zoomed
 
   constructor(canvas) {
     super();
@@ -172,6 +176,31 @@ export class SheetView extends EventTarget {
     this.dispatchEvent(new CustomEvent("change", { detail: { final } }));
   }
 
+  /** Switch view: "fit", "actual" (cssPxPerIn = screen pixels per real inch) or "dots". */
+  setZoom(mode, cssPxPerIn = this.cssPxPerIn) {
+    this.zoom = mode;
+    this.cssPxPerIn = cssPxPerIn;
+    const it = this.selected;
+    this.#center = it ? { x: it.x + it.w / 2, y: it.y + it.h / 2 }      // zoom in on the selected design
+                      : { x: SHEET_W / 2, y: SHEET_H / 2 };
+    this.draw();
+    this.dispatchEvent(new Event("zoom"));
+  }
+
+  #scaleFor(mode) {
+    if (mode === "actual") return this.cssPxPerIn / DPI;
+    if (mode === "dots") return 3;
+    const pad = 28, cw = this.canvas.clientWidth, ch = this.canvas.clientHeight;
+    return Math.min((cw - pad * 2) / SHEET_W, (ch - pad * 2) / SHEET_H);
+  }
+
+  #pan(dx, dy) {          // screen pixels
+    const s = this.#view.s;
+    this.#center.x = Math.max(0, Math.min(SHEET_W, this.#center.x + dx / s));
+    this.#center.y = Math.max(0, Math.min(SHEET_H, this.#center.y + dy / s));
+    this.draw();
+  }
+
   // ---- gestures ---------------------------------------------------------
 
   #toSheet(e) {
@@ -203,14 +232,19 @@ export class SheetView extends EventTarget {
   }
 
   #down(e) {
-    if (!this.items.length) return;
+    if (!this.items.length && this.zoom === "fit") return;
     this.canvas.setPointerCapture(e.pointerId);
     const pt = this.#toSheet(e);
     if (!this.#pointers.size) {
       // First finger picks the design; touching empty paper keeps the current one, so with a
-      // single design you can drag from anywhere.
+      // single design you can drag from anywhere. Zoomed in, empty paper pans the view instead.
       const hit = this.#hit(pt);
       if (hit) this.select(hit);
+      else if (this.zoom !== "fit") {
+        this.#pointers.set(e.pointerId, pt);
+        this.#gesture = { type: "pan", x: e.clientX, y: e.clientY };
+        return;
+      }
     }
     this.#pointers.set(e.pointerId, pt);
     this.#startGesture();
@@ -229,6 +263,11 @@ export class SheetView extends EventTarget {
   }
 
   #move(e) {
+    if (this.#gesture?.type === "pan" && this.#pointers.has(e.pointerId)) {
+      this.#pan(this.#gesture.x - e.clientX, this.#gesture.y - e.clientY);
+      this.#gesture.x = e.clientX; this.#gesture.y = e.clientY;
+      return;
+    }
     if (!this.#pointers.has(e.pointerId) || !this.#gesture || !this.selected) return;
     this.#pointers.set(e.pointerId, this.#toSheet(e));
     const g = this.#gesture, pts = [...this.#pointers.values()], it = this.selected;
@@ -249,11 +288,17 @@ export class SheetView extends EventTarget {
 
   #up(e) {
     if (!this.#pointers.delete(e.pointerId)) return;
-    if (this.#pointers.size) this.#startGesture();
-    else { this.#gesture = null; this.#changed(true); }
+    const panned = this.#gesture?.type === "pan";
+    if (this.#pointers.size && !panned) this.#startGesture();
+    else { this.#gesture = null; this.#pointers.clear(); if (!panned) this.#changed(true); }
   }
 
   #wheel(e) {     // trackpad pinch (ctrl+wheel) or scroll on iPad with a keyboard case
+    if (this.zoom !== "fit" && !e.ctrlKey) {     // zoomed in: the wheel scrolls around the sheet
+      e.preventDefault();
+      this.#pan(e.shiftKey ? e.deltaY : e.deltaX, e.shiftKey ? 0 : e.deltaY);
+      return;
+    }
     const it = this.selected;
     if (!it) return;
     e.preventDefault();
@@ -286,9 +331,10 @@ export class SheetView extends EventTarget {
     }
     const css = getComputedStyle(c);
     const col = n => css.getPropertyValue(n).trim();
-    const pad = 28;
-    const s = Math.min((cw - pad * 2) / SHEET_W, (ch - pad * 2) / SHEET_H);
-    const v = this.#view = { s, ox: (cw - SHEET_W * s) / 2, oy: (ch - SHEET_H * s) / 2 };
+    const s = this.#scaleFor(this.zoom);
+    const v = this.#view = this.zoom === "fit"
+      ? { s, ox: (cw - SHEET_W * s) / 2, oy: (ch - SHEET_H * s) / 2 }
+      : { s, ox: cw / 2 - this.#center.x * s, oy: ch / 2 - this.#center.y * s };
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
@@ -362,7 +408,7 @@ export class SheetView extends EventTarget {
     for (const it of order) {
       const vis = this.visibleOf(it), cropped = this.croppedOf(it), sel = it === this.selected;
       if (it.bitmap) {
-        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingEnabled = this.zoom !== "dots";   // dot view: every printer dot, unblurred
         // Faint everywhere, then full strength only where it will actually print.
         ctx.globalAlpha = cropped || !vis ? 0.18 : 1;
         ctx.drawImage(it.bitmap, it.x, it.y, it.w, it.h);

@@ -1,5 +1,5 @@
 // Browser side of the image pipeline: decode, crop to the ink, scale to printer dots.
-import { toGray, inkBounds, packRows, mergeRows } from "./raster.js?v=2.1";
+import { toGray, inkBounds, packRows, mergeRows } from "./raster.js?v=2.2";
 
 const MAX_SOURCE_PX = 4096;     // cap huge camera-roll images to keep phones responsive
 const CROP_THRESHOLD = 245;     // anything darker than near-white counts as part of the design
@@ -104,15 +104,18 @@ export function grayAtSize(design, w, h) {
   return toGray(ctx.getImageData(0, 0, w, h).data);
 }
 
-/** Black-on-transparent canvas showing exactly which dots will print (mirror applied). */
-export function previewBitmap(gray, w, h, threshold, mirror) {
+/** Canvas showing exactly which dots will print (mirror applied), in `ink` on transparent. */
+export function previewBitmap(gray, w, h, threshold, mirror, ink = [0, 0, 0]) {
   const c = canvas(w, h);
   const ctx = c.getContext("2d");
   const img = ctx.createImageData(w, h);
   const d = img.data;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
-      if (gray[y * w + (mirror ? w - 1 - x : x)] < threshold) d[(y * w + x) * 4 + 3] = 255;
+      if (gray[y * w + (mirror ? w - 1 - x : x)] < threshold) {
+        const i = (y * w + x) * 4;
+        d[i] = ink[0]; d[i + 1] = ink[1]; d[i + 2] = ink[2]; d[i + 3] = 255;
+      }
     }
   }
   ctx.putImageData(img, 0, 0);
