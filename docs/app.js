@@ -254,14 +254,26 @@ function showPrinter() {
 }
 printer.addEventListener("connection", showPrinter);
 
-// Diagnostics log, so a failure on the phone can be copied and shared.
-const logLines = [];
-printer.addEventListener("log", e => {
-  const time = new Date().toLocaleTimeString([], { hour12: false });
-  logLines.push(`${time}  ${e.detail}`);
-  if (logLines.length > 300) logLines.shift();
-  $("log").textContent = logLines.join("\n");
-});
+// Diagnostics log. Kept across restarts (the last LOG_KEEP lines), and on this PC also written to
+// the desktop helper's log file, so problems can be looked into afterwards without copying anything.
+const LOG_KEY = "log", LOG_KEEP = 2000, LOG_SHOW = 300;
+const logLines = (() => { const l = store.get(LOG_KEY, []); return Array.isArray(l) ? l : []; })();
+let logSaveTimer = null;
+function record(text, kind = "log") {
+  const stamp = new Date().toLocaleString("sv-SE", { hour12: false });   // 2026-12-05 21:14:03
+  logLines.push(`${stamp}  ${kind === "log" ? "" : kind + ": "}${text}`);
+  if (logLines.length > LOG_KEEP) logLines.splice(0, logLines.length - LOG_KEEP);
+  $("log").textContent = logLines.slice(-LOG_SHOW).join("\n");
+  clearTimeout(logSaveTimer);                                    // batch the storage writes
+  logSaveTimer = setTimeout(() => store.set(LOG_KEY, logLines), 500);
+  printer.report?.(kind, text);
+}
+printer.addEventListener("log", e => record(e.detail));
+// Anything that goes wrong in the app itself, not just printing.
+addEventListener("error", e => record(`${e.message} (${(e.filename || "").split("/").pop()}:${e.lineno})`, "app error"));
+addEventListener("unhandledrejection", e => record(String(e.reason?.stack || e.reason), "app error"));
+addEventListener("pagehide", () => store.set(LOG_KEY, logLines));
+record(`app started: Stencil v${VERSION}, ${printer.isUsb ? "USB" : "Bluetooth"}, ${navigator.userAgent}`, "start");
 $("copy-log").addEventListener("click", async () => {
   const text = `Stencil v${VERSION} · ${navigator.userAgent}\n${logLines.join("\n")}`;
   try { await navigator.clipboard.writeText(text); $("copy-log").textContent = "Copied"; }
@@ -307,6 +319,9 @@ $("print").addEventListener("click", async () => {
     $("progress").hidden = false;
     $("progress").value = 0;
     updatePrintButton();
+    record(`printing ${printed.length} design(s) from ${fmtIn(sheet.cursor)} down the sheet, ${fmtIn(height)} of rows, ` +
+           `${job.length} bytes: ` + printed.map(it => `${fmtIn(it.w)} × ${fmtIn(it.h)} at ${fmtIn(it.y)} down`).join("; ") +
+           `; threshold ${settings.threshold}, darkness ${settings.density}`, "print");
     say("Printing…");
     await printer.print(job, f => { $("progress").value = f; });
     // The sheet stays where the print stopped; the paper sensor resets this when it's taken out.
@@ -410,6 +425,7 @@ $("cal-print").addEventListener("click", async () => {
 function say(text, bad = false) {
   $("message").textContent = text;
   $("message").classList.toggle("bad", bad);
+  if (bad && text) record(text, "shown to user");   // every error message the user saw is on record
 }
 
 $("version").textContent = `Stencil v${VERSION}${printer.isUsb ? " · USB" : ""}`;

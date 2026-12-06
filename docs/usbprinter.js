@@ -124,4 +124,33 @@ export class UsbPrinter extends EventTarget {
   #emit(type) { this.dispatchEvent(new Event(type)); }
 
   log(text) { this.dispatchEvent(new CustomEvent("log", { detail: text })); }
+
+  // ---- forwarding the app's log to the helper's file on disk ----
+  #outbox = [];
+  #flushing = false;
+
+  /** Queue one entry for the helper's log file. Kept and retried if the helper is briefly away. */
+  report(kind, msg) {
+    this.#outbox.push({ t: new Date().toISOString(), kind, msg });
+    if (this.#outbox.length > 2000) this.#outbox.splice(0, this.#outbox.length - 2000);
+    this.#flush();
+  }
+
+  async #flush() {
+    if (this.#flushing || !this.#outbox.length) return;
+    this.#flushing = true;
+    try {
+      while (this.#outbox.length) {
+        const batch = this.#outbox.slice(0, 200);
+        const r = await fetch("api/log", { method: "POST", headers: { "Content-Type": "application/json" },
+                                           body: JSON.stringify({ entries: batch }) });
+        if (!r.ok) throw new Error(`log upload ${r.status}`);
+        this.#outbox.splice(0, batch.length);
+      }
+    } catch {
+      setTimeout(() => this.#flush(), 5000);    // helper restarting or busy: try again shortly
+    } finally {
+      this.#flushing = false;
+    }
+  }
 }
