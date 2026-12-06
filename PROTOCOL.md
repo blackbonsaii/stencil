@@ -31,7 +31,7 @@ Measured throughput: ~30 KB/s (a 147 KB job in 4.8 s; a full Letter sheet ≈ 46
 | `1f 11 11` | `1a 06 xx` | paper: bit 0 set = loaded (`89` loaded, `88` empty) |
 | `1f 11 07` | `1a 07 a b c` | firmware a.b.c |
 | `1f 11 09` | `1a 08 <ascii>` | serial number |
-| `1f 11 12` | `1a 05 xx` | cover: `98` = closed (open value not yet observed) |
+| `1f 11 12` | `1a 05 xx` | cover: `98` = closed, `99` = open (seen 2026-12-05) |
 
 Unsolicited messages seen:
 - `1a 3b 04 18 00 00 00` ~2 s after the BLE connect (meaning unknown).
